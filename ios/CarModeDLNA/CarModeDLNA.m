@@ -579,12 +579,239 @@ static NSString *lan_ip(void) {
 }
 @end
 
+#pragma mark - Synthetic frames (fallback when CarMode has nothing to decode)
+
+typedef void (^CMSynthHandler)(CMSampleBufferRef sb);
+
+@interface CMSynth : NSObject
+@property (nonatomic, copy) CMSynthHandler handler;
+@property (nonatomic, assign) BOOL running;
+- (void)start;
+- (void)stop;
+@end
+
+// Declared after the interface so the callback body can reach the property.
+static void cm_synth_encode_cb(void *refcon, void *frameRefcon, OSStatus status,
+                               VTEncodeInfoFlags flags, CMSampleBufferRef sb) {
+    if (status != noErr || !sb) return;
+    CMSynth *s = (__bridge CMSynth *)refcon;
+    CMSynthHandler h = s.handler;
+    if (h) h(sb);
+}
+
+@implementation CMSynth {
+    VTCompressionSessionRef _session;
+    dispatch_source_t _timer;
+    uint64_t _frame;
+    size_t _w, _h;
+}
+
+- (instancetype)init {
+    if ((self = [super init])) { _w = 1280; _h = 480; }
+    return self;
+}
+
+- (BOOL)setupEncoder {
+    if (_session) return YES;
+    NSDictionary *spec = @{
+        (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
+        (__bridge NSString *)kCVPixelBufferWidthKey: @(_w),
+        (__bridge NSString *)kCVPixelBufferHeightKey: @(_h),
+        (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{}
+    };
+    OSStatus st = VTCompressionSessionCreate(kCFAllocatorDefault, (int32_t)_w, (int32_t)_h,
+                                             kCMVideoCodecType_H264, NULL,
+                                             (__bridge CFDictionaryRef)spec, NULL,
+                                             cm_synth_encode_cb, (__bridge void *)self, &_session);
+    if (st != noErr || !_session) {
+        NSLog(@"[CarCast] synth encoder unavailable (%d)", (int)st);
+        _session = NULL;
+        return NO;
+    }
+    VTSessionSetProperty(_session, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
+    VTSessionSetProperty(_session, kVTCompressionPropertyKey_ProfileLevel,
+                         kVTProfileLevel_H264_Main_AutoLevel);
+    VTSessionSetProperty(_session, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
+    VTSessionSetProperty(_session, kVTCompressionPropertyKey_AverageBitRate,
+                         (__bridge CFTypeRef)@(2500000));
+    VTSessionSetProperty(_session, kVTCompressionPropertyKey_MaxKeyFrameInterval,
+                         (__bridge CFTypeRef)@(15));
+    VTCompressionSessionPrepareToEncodeFrames(_session);
+    return YES;
+}
+
+- (void)drawInto:(CGContextRef)c index:(uint64_t)idx {
+    const CGFloat W = _w, H = _h;
+
+    // Background
+    CGColorSpaceRef rgb = CGColorSpaceCreateDeviceRGB();
+    CGFloat top[4] = {0.055f, 0.062f, 0.075f, 1.0f};
+    CGFloat bot[4] = {0.020f, 0.024f, 0.030f, 1.0f};
+    CGColorRef c1 = CGColorCreate(rgb, top);
+    CGColorRef c2 = CGColorCreate(rgb, bot);
+    CGGradientRef grad = CGGradientCreateWithColors(rgb, (__bridge CFArrayRef)@[
+        (__bridge id)c1, (__bridge id)c2], NULL);
+    CGContextDrawLinearGradient(c, grad, CGPointMake(0, H), CGPointMake(0, 0), 0);
+    CGGradientRelease(grad);
+    CGColorRelease(c1); CGColorRelease(c2);
+    CGColorSpaceRelease(rgb);
+
+    UIGraphicsPushContext(c);
+
+    // Cards
+    CGFloat cardY = H * 0.30f;
+    CGFloat cardH = H * 0.50f;
+    CGFloat leftW = W * 0.56f;
+    UIBezierPath *left = [UIBezierPath bezierPathWithRoundedRect:
+        CGRectMake(W * 0.035f, cardY, leftW, cardH) cornerRadius:18];
+    [[UIColor colorWithWhite:1.0 alpha:0.06f] setFill];
+    [left fill];
+
+    CGFloat rx = W * 0.035f + leftW + W * 0.025f;
+    CGFloat rightW = W - rx - W * 0.035f;
+    UIBezierPath *right = [UIBezierPath bezierPathWithRoundedRect:
+        CGRectMake(rx, cardY, rightW, cardH) cornerRadius:18];
+    [[UIColor colorWithWhite:1.0 alpha:0.06f] setFill];
+    [right fill];
+
+    // Left card: now playing
+    NSDictionary *big = @{ NSFontAttributeName: [UIFont systemFontOfSize:34 weight:UIFontWeightSemibold],
+                           NSForegroundColorAttributeName: [UIColor whiteColor] };
+    NSDictionary *small = @{ NSFontAttributeName: [UIFont systemFontOfSize:19 weight:UIFontWeightRegular],
+                             NSForegroundColorAttributeName: [UIColor colorWithWhite:0.65f alpha:1.0f] };
+    [[NSString stringWithFormat:@"CarMode DLNA"] drawAtPoint:CGPointMake(W * 0.065f, cardY + 24) withAttributes:big];
+    [[NSString stringWithFormat:@"已连接 · 车机投屏中"] drawAtPoint:CGPointMake(W * 0.065f, cardY + 68) withAttributes:small];
+
+    // Progress bar animating so the sink sees motion
+    CGFloat pw = leftW - W * 0.06f;
+    CGFloat py = cardY + cardH - 46;
+    UIBezierPath *track = [UIBezierPath bezierPathWithRoundedRect:CGRectMake(W * 0.065f, py, pw, 6) cornerRadius:3];
+    [[UIColor colorWithWhite:1.0 alpha:0.14f] setFill];
+    [track fill];
+    CGFloat prog = (CGFloat)((idx % 150) / 150.0);
+    UIBezierPath *fillbar = [UIBezierPath bezierPathWithRoundedRect:
+        CGRectMake(W * 0.065f, py, MAX(6.0f, pw * prog), 6) cornerRadius:3];
+    [[UIColor colorWithRed:0.235f green:0.784f blue:0.635f alpha:1.0f] setFill];
+    [fillbar fill];
+
+    // Right card: clock + status
+    NSDateFormatter *df = [NSDateFormatter new];
+    df.dateFormat = @"HH:mm";
+    NSString *clock = [df stringFromDate:[NSDate date]];
+    NSDictionary *clockAttrs = @{ NSFontAttributeName: [UIFont monospacedDigitSystemFontOfSize:64 weight:UIFontWeightLight],
+                                  NSForegroundColorAttributeName: [UIColor whiteColor] };
+    CGSize cs = [clock sizeWithAttributes:clockAttrs];
+    [clock drawAtPoint:CGPointMake(rx + (rightW - cs.width) / 2, cardY + 34) withAttributes:clockAttrs];
+    NSString *state = [NSString stringWithFormat:@"HTTP :8080  ·  %llu 帧", idx];
+    CGSize ss = [state sizeWithAttributes:small];
+    [state drawAtPoint:CGPointMake(rx + (rightW - ss.width) / 2, cardY + cardH - 52) withAttributes:small];
+
+    // Status bar
+    NSDictionary *bar = @{ NSFontAttributeName: [UIFont systemFontOfSize:17 weight:UIFontWeightMedium],
+                           NSForegroundColorAttributeName: [UIColor colorWithWhite:0.72f alpha:1.0f] };
+    [@"< CarMode" drawAtPoint:CGPointMake(W * 0.035f, 18) withAttributes:bar];
+    CGSize bs = [clock sizeWithAttributes:bar];
+    [clock drawAtPoint:CGPointMake((W - bs.width) / 2, 18) withAttributes:bar];
+
+    // Dock
+    CGFloat dockY = H - 74;
+    UIBezierPath *dock = [UIBezierPath bezierPathWithRoundedRect:
+        CGRectMake(W * 0.13f, dockY, W * 0.74f, 62) cornerRadius:16];
+    [[UIColor colorWithWhite:1.0 alpha:0.08f] setFill];
+    [dock fill];
+
+    NSArray *glyphs = @[@"📞", @"🗺", @"♫", @"⚙"];
+    NSDictionary *glyphAttrs = @{ NSFontAttributeName: [UIFont systemFontOfSize:26] };
+    CGFloat step = (W * 0.74f) / glyphs.count;
+    for (NSUInteger i = 0; i < glyphs.count; i++) {
+        CGSize gs = [glyphs[i] sizeWithAttributes:glyphAttrs];
+        CGFloat cx = W * 0.13f + step * i + (step - gs.width) / 2;
+        [glyphs[i] drawAtPoint:CGPointMake(cx, dockY + (62 - gs.height) / 2) withAttributes:glyphAttrs];
+    }
+
+    UIGraphicsPopContext();
+}
+
+- (void)tick {
+    if (!_session && ![self setupEncoder]) return;
+
+    CVPixelBufferRef pb = NULL;
+    NSDictionary *attrs = @{ (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{} };
+    if (CVPixelBufferCreate(kCFAllocatorDefault, _w, _h, kCVPixelFormatType_32BGRA,
+                            (__bridge CFDictionaryRef)attrs, &pb) != kCVReturnSuccess || !pb) {
+        return;
+    }
+
+    CVPixelBufferLockBaseAddress(pb, 0);
+    void *base = CVPixelBufferGetBaseAddress(pb);
+    size_t bpr = CVPixelBufferGetBytesPerRow(pb);
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef c = CGBitmapContextCreate(base, _w, _h, 8, bpr, cs,
+        kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
+    if (c) {
+        [self drawInto:c index:_frame];
+        CGContextRelease(c);
+    }
+    CGColorSpaceRelease(cs);
+    CVPixelBufferUnlockBaseAddress(pb, 0);
+
+    // Ask for a keyframe through the per-frame options; the property form of
+    // this is not available on every iOS build.
+    NSDictionary *frameProps = nil;
+    if (_frame % 15 == 0) {
+        frameProps = @{ (__bridge NSString *)kVTEncodeFrameOptionKey_ForceKeyFrame: @YES };
+    }
+
+    CMTime pts = CMTimeMake((int64_t)(_frame * (90000 / 15)), 90000);
+    VTCompressionSessionEncodeFrame(_session, pb, pts, CMTimeMake(1, 15),
+                                    (__bridge CFDictionaryRef)frameProps, NULL, NULL);
+    CVPixelBufferRelease(pb);
+    _frame++;
+}
+
+- (void)start {
+    if (self.running) return;
+    if (![self setupEncoder]) return;
+    self.running = YES;
+
+    dispatch_queue_t q = dispatch_queue_create("carmode.dlna.synth", DISPATCH_QUEUE_SERIAL);
+    _timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, q);
+    dispatch_source_set_timer(_timer, dispatch_time(DISPATCH_TIME_NOW, 0),
+                              NSEC_PER_SEC / 15, NSEC_PER_MSEC * 5);
+    __weak typeof(self) weakSelf = self;
+    dispatch_source_set_event_handler(_timer, ^{ [weakSelf tick]; });
+    dispatch_resume(_timer);
+    NSLog(@"[CarCast] fallback renderer started (%zux%zu @15fps)", _w, _h);
+}
+
+- (void)stop {
+    if (!self.running) return;
+    self.running = NO;
+    if (_timer) {
+        dispatch_source_cancel(_timer);
+        _timer = nil;
+    }
+    NSLog(@"[CarCast] fallback renderer stopped");
+}
+
+- (void)dealloc {
+    if (_session) {
+        VTCompressionSessionInvalidate(_session);
+        CFRelease(_session);
+    }
+}
+
+@end
+
 #pragma mark - Bridge
 
 @interface CMBridge : NSObject
 @property (nonatomic, assign) TSMux *muxer;      // calloc'd, lives for the app's life
 @property (nonatomic, strong) CMLiveServer *server;
 @property (nonatomic, strong) CMSoap *soap;
+@property (nonatomic, strong) CMSynth *synth;
+@property (nonatomic, strong) NSTimer *watchdog;
+@property (nonatomic, assign) NSTimeInterval lastRealFrameAt;
 @property (nonatomic, assign) int64_t ptsOffset;
 @property (nonatomic, assign) BOOL started;
 @property (nonatomic, assign) BOOL haveOffset;
@@ -602,6 +829,11 @@ static CMBridge *gBridge = nil;
         gBridge.muxer = calloc(1, sizeof(TSMux));
         gBridge.server = [[CMLiveServer alloc] initWithPort:8080];
         gBridge.soap = [CMSoap new];
+        gBridge.synth = [CMSynth new];
+        __weak CMBridge *weakBridge = gBridge;
+        gBridge.synth.handler = ^(CMSampleBufferRef sb) {
+            [weakBridge feedEncodedSampleBuffer:sb isSynthetic:YES];
+        };
     });
     return gBridge;
 }
@@ -612,18 +844,68 @@ static CMBridge *gBridge = nil;
     BOOL ok = [self.server start];
     NSLog(@"[CarCast] http server %@ url=%@", ok ? @"up" : @"fail", self.server.streamURL);
     if (!ok) return;
+
+    // CarMode only produces frames while it is actually decoding something. With
+    // no CarPlay accessory there is nothing to decode, so start our own renderer
+    // as the fallback producer and turn it off once real frames show up.
+    [self.synth start];
+    [self startWatchdog];
+
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         [self.soap discoverWithTimeout:3.0 completion:^(CMSoapRenderer *r) {
-            if (!r.controlURL) return;
+            if (!r.controlURL) {
+                NSLog(@"[CarCast] no DLNA renderer found");
+                return;
+            }
             NSLog(@"[CarCast] renderer %@ -> %@", r.friendlyName, r.controlURL);
-            [self.soap playURL:self.server.streamURL title:@"CarCast" on:r];
+            [self.soap playURL:self.server.streamURL title:@"CarMode DLNA" on:r];
         }];
     });
 }
 
+// Switch back to the synthetic renderer if real frames stop arriving, so the
+// stream never dies on the sink mid-session.
+- (void)startWatchdog {
+    if (self.watchdog) return;
+    self.watchdog = [NSTimer scheduledTimerWithTimeInterval:2.0 repeats:YES block:^(NSTimer *t) {
+        if (self.synth.running) return;
+        NSTimeInterval idle = [NSDate date].timeIntervalSince1970 - self.lastRealFrameAt;
+        if (idle > 3.0) {
+            NSLog(@"[CarCast] no frames for %.0fs, falling back to synthetic", idle);
+            [self resetMuxState];
+            [self.synth start];
+        }
+    }];
+}
+
+- (void)resetMuxState {
+    // Only force the tables to be re-emitted. Continuity counters and the PTS
+    // clock stay as they are: a sink that sees PTS jump backwards or a CC jump
+    // mid-stream tends to tear the picture down instead of resyncing.
+    self.muxer->wroteTables = NO;
+    self.haveOffset = NO;
+}
+
 - (void)feedSampleBuffer:(CMSampleBufferRef)sb {
+    [self processSampleBuffer:sb synthetic:NO];
+}
+
+- (void)feedEncodedSampleBuffer:(CMSampleBufferRef)sb isSynthetic:(BOOL)synthetic {
+    [self processSampleBuffer:sb synthetic:synthetic];
+}
+
+- (void)processSampleBuffer:(CMSampleBufferRef)sb synthetic:(BOOL)synthetic {
     if (!CMSampleBufferDataIsReady(sb)) return;
+    if (!synthetic) {
+        self.lastRealFrameAt = [NSDate date].timeIntervalSince1970;
+        if (self.synth.running) {
+            NSLog(@"[CarCast] real frames arrived, stopping fallback renderer");
+            [self.synth stop];
+            [self resetMuxState];
+        }
+    }
+
     CMFormatDescriptionRef fmt = CMSampleBufferGetFormatDescription(sb);
     if (!fmt || CMFormatDescriptionGetMediaType(fmt) != kCMMediaType_Video) return;
     if (CMFormatDescriptionGetMediaSubType(fmt) != kCMVideoCodecType_H264) return;
@@ -707,13 +989,24 @@ static CMBridge *gBridge = nil;
 
     CMTime pts = CMSampleBufferGetPresentationTimeStamp(sb);
     int64_t t90 = CMTIME_IS_VALID(pts) ? (int64_t)(CMTimeGetSeconds(pts) * 90000.0) : 0;
-    if (!self.haveOffset && t90 != 0) {
-        // Rebase so the first frame lands near zero; some sinks dislike large PTS.
-        self.ptsOffset = -t90;
-        self.haveOffset = YES;
+    int64_t out90;
+    if (synthetic) {
+        // The fallback renderer numbers frames from zero itself, but the muxer's
+        // clock is already running, so lay them on top of the current PTS at the
+        // renderer's own 15fps cadence.
+        out90 = self.muxer->lastPts + (90000 / 15);
+    } else {
+        if (!self.haveOffset) {
+            // Rebase so the first frame lands near zero; some sinks dislike large PTS.
+            self.ptsOffset = -t90;
+            self.haveOffset = YES;
+        }
+        out90 = t90 + self.ptsOffset;
     }
-    int64_t out90 = self.haveOffset ? (t90 + self.ptsOffset) : 0;
     if (out90 < 0) out90 = 0;
+    // A sink will drop the stream if PTS ever goes backwards.
+    if (out90 <= self.muxer->lastPts) out90 = self.muxer->lastPts + 3000;
+    self.muxer->lastPts = out90;
 
     [self startIfNeeded];
 

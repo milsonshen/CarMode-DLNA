@@ -42,6 +42,7 @@ xcrun --sdk iphoneos clang \
   -framework CoreMedia \
   -framework CoreVideo \
   -framework CoreGraphics \
+  -framework QuartzCore \
   -Wl,-install_name,@executable_path/Frameworks/CarModeDLNA.dylib \
   -o "$DYLIB" \
   "$SRC"
