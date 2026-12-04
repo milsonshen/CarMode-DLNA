@@ -1,0 +1,35 @@
+name: Build CarMode DLNA patch
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-14
+    timeout-minutes: 40
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install tooling
+        run: |
+          brew install ldid
+          ldid -v || true
+
+      - name: Build dylib + patch IPA
+        run: |
+          chmod +x ios/CarModeDLNA/build_patched_ipa.sh
+          bash ios/CarModeDLNA/build_patched_ipa.sh
+
+      - name: Show result
+        run: |
+          ls -l dist/
+          shasum -a 256 dist/*.ipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CarMode-DLNA-ipa
+          path: dist/CarMode-DLNA.ipa
+          if-no-files-found: error

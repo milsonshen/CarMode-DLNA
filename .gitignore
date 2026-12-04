@@ -1,0 +1,10 @@
+﻿build/
+dist/
+DerivedData/
+__pycache__/
+*.pyc
+*.ipa
+*.zip
+*.exe
+*.bin
+*.dylib
