@@ -4,7 +4,7 @@
 # Runs on a macOS GitHub runner (needs Xcode for the iPhoneOS SDK + ldid).
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 WORK="${WORK:-$RUNNER_TEMP/carmode-patch}"
 SRC_ZIP="${SRC_ZIP:-}"
 OUT="${OUT:-$ROOT/dist/CarMode-DLNA.ipa}"
